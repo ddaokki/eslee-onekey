@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private readonly WindowsProcessService _processes = new();
     private readonly StartupRegistrationService _startup = new();
     private JsonSettingsStore? _settingsStore;
+    private readonly SemaphoreSlim _settingsSaveGate = new(1);
     private JsonSessionStore? _sessionStore;
     private DpapiSecretStore? _secretStore;
     private FileAppLogger? _logger;
@@ -312,7 +313,8 @@ public partial class MainWindow : Window
             _engine,
             hotkey,
             monitor,
-            CreateRuleBindings(windowHandle));
+            CreateRuleBindings(windowHandle),
+            rule => LaunchChoices.Resolve(rule, _appSettings.LaunchChoices ?? [], _appSettings.SelectedLaunchChoiceId));
         await _coordinator.InitializeAsync();
         if (_coordinator.LastError is not null)
         {
@@ -574,7 +576,7 @@ public partial class MainWindow : Window
             SchemaVersion = SettingsMigration.CurrentSchemaVersion,
             Automations = [.. _rules],
         };
-        await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+        await PersistSettingsAsync();
         _logger?.Info("automation-rules-applied", logMessage);
         await StartRuntimeAsync();
         SyncQuickButtons();
@@ -837,6 +839,7 @@ public partial class MainWindow : Window
             HotkeyText.Text.Trim()),
         LaunchExecutablePath = UseProgramCheck.IsChecked == true ? LaunchPathText.Text.Trim() : string.Empty,
         LaunchArguments = UseProgramCheck.IsChecked == true ? LaunchArgumentsText.Text.Trim() : string.Empty,
+        UseLaunchChoices = _automation.UseLaunchChoices,
         WatchProcessName = UseProgramCheck.IsChecked == true
             ? WindowsProcessService.NormalizeProcessName(WatchProcessText.Text)
             : string.Empty,
@@ -1107,7 +1110,7 @@ public partial class MainWindow : Window
     {
         if (_settingsStore is not null)
         {
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
         }
     }
 
@@ -1343,7 +1346,7 @@ public partial class MainWindow : Window
                 SchemaVersion = SettingsMigration.CurrentSchemaVersion,
                 Automations = [.. _rules],
             };
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
             _logger?.Info("settings-saved", "자동화 규칙을 저장하고 다시 적용했습니다.");
             await StartRuntimeAsync();
             SyncQuickButtons();
@@ -1444,7 +1447,7 @@ public partial class MainWindow : Window
             // 엔진은 규칙 단위로만 설정을 읽으므로 전역 값을 규칙에 얹어 저장한다.
             ApplyGlobalsToRules();
             _appSettings = _appSettings with { Automations = [.. _rules] };
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
             _startup.SetEnabled(
                 _appSettings.StartWithWindows,
                 Environment.ProcessPath ?? throw new InvalidOperationException("현재 실행 경로를 찾을 수 없습니다."));
@@ -1504,12 +1507,12 @@ public partial class MainWindow : Window
 
     private async void StartNow_Click(object sender, RoutedEventArgs e)
     {
-        if (_engine is null)
+        if (_coordinator is null)
         {
             MessageBox.Show("자동화가 비활성화되었거나 아직 준비되지 않았습니다.", "eslee OneKey");
             return;
         }
-        await _engine.StartAsync(AutomationTrigger.Hotkey);
+        await _coordinator.StartCurrentRuleAsync();
         UpdateStatus();
     }
 
@@ -1810,7 +1813,7 @@ public partial class MainWindow : Window
     /// 현재 기본 출력이 헤드셋인지 스피커인지 다시 읽어 오디오 버튼 강조와 보드 상태에 반영합니다.
     /// 버튼 창도 보드 연결도 없으면 읽지 않습니다.
     /// </summary>
-    private async Task RefreshQuickAudioAsync()
+    private async Task RefreshQuickAudioAsync(bool publish = true)
     {
         if (_audioWindow is null && _boardLink is not { IsConnected: true })
         {
@@ -1833,7 +1836,10 @@ public partial class MainWindow : Window
 
         _quickAudioHeadset = headset;
         _audioWindow?.SetActiveDevice(headset);
-        PublishBoardState();
+        if (publish)
+        {
+            PublishBoardState();
+        }
     }
 
     /// <summary>
@@ -2202,7 +2208,7 @@ public partial class MainWindow : Window
         Paused: _paused,
         Rules: _appSettings.Automations
             .Where(rule => rule.Enabled)
-            .Select(rule => new BoardLinkRule(rule.Id, rule.Name, rule.Hotkey.ToString()))
+            .Select(rule => new BoardLinkRule(rule.Id, rule.Name, rule.Hotkey.ToString(), rule.UseLaunchChoices))
             .ToArray(),
         Status: new BoardLinkStatus(_quickStatusText, _quickStatusIsError),
         Audio: new BoardLinkAudio(
@@ -2210,7 +2216,42 @@ public partial class MainWindow : Window
             _appSettings.AutoSwitchAudio,
             SpeakerConfigured: !string.IsNullOrWhiteSpace(_appSettings.QuickSpeakerEndpointId),
             HeadsetConfigured: !string.IsNullOrWhiteSpace(QuickHeadsetEndpointId)),
-        Hosted: _boardHosted);
+        Hosted: _boardHosted)
+    {
+        LaunchChoices = GetBoardLaunchChoices(),
+        SelectedLaunchChoiceId = _appSettings.SelectedLaunchChoiceId,
+    };
+
+    private BoardLinkLaunchChoice[] GetBoardLaunchChoices() =>
+        BoardLinkProtocol.LimitLaunchChoices((_appSettings.LaunchChoices ?? [])
+            .OfType<LaunchChoice>()
+            .Select(choice => new BoardLinkLaunchChoice(choice.Id, choice.Name)));
+
+    private async Task PersistSettingsAsync(string? launchChoiceId = null)
+    {
+        await _settingsSaveGate.WaitAsync();
+        try
+        {
+            if (launchChoiceId is null)
+            {
+                await _settingsStore!.SaveAsync(_appSettings, CancellationToken.None);
+                return;
+            }
+
+            if (!GetBoardLaunchChoices().Any(choice => choice.Id == launchChoiceId))
+            {
+                throw new BoardLinkRequestException(BoardLinkProtocol.LaunchChoiceNotFoundMessage);
+            }
+
+            var updated = _appSettings with { SelectedLaunchChoiceId = launchChoiceId };
+            await _settingsStore!.SaveAsync(updated, CancellationToken.None);
+            _appSettings = _appSettings with { SelectedLaunchChoiceId = launchChoiceId };
+        }
+        finally
+        {
+            _settingsSaveGate.Release();
+        }
+    }
 
     /// <summary>연결된 보드에 상태를 알립니다. 같은 상태는 서버가 걸러 내고 250ms 간격으로 모아 보냅니다.</summary>
     private void PublishBoardState()
@@ -2230,7 +2271,7 @@ public partial class MainWindow : Window
         public Task<BoardLinkState> GetStateAsync() =>
             window.Dispatcher.InvokeAsync(async () =>
             {
-                await window.RefreshQuickAudioAsync();
+                await window.RefreshQuickAudioAsync(publish: false);
                 return window.BuildBoardState();
             }).Task.Unwrap();
 
@@ -2247,6 +2288,9 @@ public partial class MainWindow : Window
                 var (ok, message) = await window.OtherAccountSignInFromQuickAsync();
                 return new BoardLinkActionResult(ok, message);
             }).Task.Unwrap();
+
+        public Task SetLaunchChoiceAsync(string choiceId) =>
+            window.Dispatcher.InvokeAsync(() => window.PersistSettingsAsync(choiceId)).Task.Unwrap();
 
         public Task<BoardLinkActionResult> SetAudioAsync(bool headset) =>
             window.Dispatcher.InvokeAsync(async () =>

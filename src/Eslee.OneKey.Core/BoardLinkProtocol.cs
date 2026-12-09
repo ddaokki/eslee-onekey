@@ -1,11 +1,14 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Eslee.OneKey.Core;
 
 /// <summary>위젯 보드 카드에 보여 줄 자동화 버튼 하나입니다. 바탕화면 버튼 창과 같은 값입니다.</summary>
-public sealed record BoardLinkRule(Guid Id, string Name, string Hotkey);
+public sealed record BoardLinkRule(Guid Id, string Name, string Hotkey, bool UsesLaunchChoices = false);
+
+public sealed record BoardLinkLaunchChoice(string Id, string Name);
 
 /// <summary>바탕화면 버튼 창의 상태 줄과 같은 문구입니다. 비어 있으면 Text가 null입니다.</summary>
 public sealed record BoardLinkStatus(string? Text, bool IsError);
@@ -28,6 +31,9 @@ public sealed record BoardLinkState(
     BoardLinkAudio Audio,
     bool Hosted)
 {
+    public IReadOnlyList<BoardLinkLaunchChoice> LaunchChoices { get; init; } = [];
+    public string? SelectedLaunchChoiceId { get; init; }
+
     public bool Equals(BoardLinkState? other) =>
         other is not null &&
         Ready == other.Ready &&
@@ -35,7 +41,9 @@ public sealed record BoardLinkState(
         Hosted == other.Hosted &&
         Status == other.Status &&
         Audio == other.Audio &&
-        Rules.SequenceEqual(other.Rules);
+        Rules.SequenceEqual(other.Rules) &&
+        SelectedLaunchChoiceId == other.SelectedLaunchChoiceId &&
+        LaunchChoices.SequenceEqual(other.LaunchChoices);
 
     public override int GetHashCode()
     {
@@ -48,6 +56,11 @@ public sealed record BoardLinkState(
         foreach (var rule in Rules)
         {
             hash.Add(rule);
+        }
+        hash.Add(SelectedLaunchChoiceId);
+        foreach (var choice in LaunchChoices)
+        {
+            hash.Add(choice);
         }
 
         return hash.ToHashCode();
@@ -65,6 +78,13 @@ public sealed record BoardLinkHelloRequest(int Id) : BoardLinkRequest(Id, BoardL
 public sealed record BoardLinkGetStateRequest(int Id) : BoardLinkRequest(Id, BoardLinkProtocol.GetStateType);
 
 public sealed record BoardLinkRunRuleRequest(int Id, Guid RuleId) : BoardLinkRequest(Id, BoardLinkProtocol.RunRuleType);
+
+public sealed record BoardLinkSetLaunchChoiceRequest(int Id, string ChoiceId)
+    : BoardLinkRequest(Id, BoardLinkProtocol.SetLaunchChoiceType);
+
+public sealed class BoardLinkRequestException(string message) : Exception(message)
+{
+}
 
 public sealed record BoardLinkOtherAccountSignInRequest(int Id)
     : BoardLinkRequest(Id, BoardLinkProtocol.OtherAccountSignInType);
@@ -98,6 +118,8 @@ public interface IBoardLinkHandler
 
     Task<BoardLinkActionResult> RunRuleAsync(Guid ruleId);
 
+    Task SetLaunchChoiceAsync(string choiceId);
+
     Task<BoardLinkActionResult> OtherAccountSignInAsync();
 
     /// <summary>원격 호출에서는 장치가 비어 있어도 설정 창을 열지 않고 실패 문구만 돌려줍니다.</summary>
@@ -118,7 +140,7 @@ public interface IBoardLinkHandler
 /// JSON 객체 하나를 주고받습니다. 와이어 규약은 robo-briefing 위젯 보드의 onekeyLink와
 /// 같아야 합니다. 토큰, 세션 경로, Discord 비밀 값은 절대 싣지 않습니다.
 /// </summary>
-public static class BoardLinkProtocol
+public static partial class BoardLinkProtocol
 {
     public const int Version = 1;
 
@@ -131,6 +153,7 @@ public static class BoardLinkProtocol
     public const string HelloType = "hello";
     public const string GetStateType = "getState";
     public const string RunRuleType = "runRule";
+    public const string SetLaunchChoiceType = "setLaunchChoice";
     public const string OtherAccountSignInType = "otherAccountSignIn";
     public const string SetAudioType = "setAudio";
     public const string OpenVolumeMixerType = "openVolumeMixer";
@@ -143,6 +166,21 @@ public static class BoardLinkProtocol
     public const string InvalidRequestMessage = "요청 형식이 올바르지 않습니다.";
     public const string RuleNotFoundMessage = "켜 둔 자동화를 찾지 못했습니다.";
     public const string RequestFailedMessage = "요청을 처리하지 못했습니다.";
+    public const string LaunchChoiceNotFoundMessage = "실행 선택지를 찾지 못했습니다.";
+
+    private const int MaxLaunchChoices = 8;
+    private const int MaxLaunchChoiceNameLength = 40;
+
+    [GeneratedRegex(@"\A[a-z0-9-]{1,32}\z")]
+    private static partial Regex LaunchChoiceIdPattern();
+
+    public static BoardLinkLaunchChoice[] LimitLaunchChoices(IEnumerable<BoardLinkLaunchChoice> choices) =>
+        choices
+            .Where(choice => choice.Id is not null && LaunchChoiceIdPattern().IsMatch(choice.Id) &&
+                choice.Name is { Length: > 0 and <= MaxLaunchChoiceNameLength })
+            .DistinctBy(choice => choice.Id)
+            .Take(MaxLaunchChoices)
+            .ToArray();
 
     public static string BuildDefaultPipeName() => BuildPipeName(Environment.UserName);
 
@@ -212,6 +250,14 @@ public static class BoardLinkProtocol
                         ? new BoardLinkRunRuleRequest(requestId, ruleId)
                         : null;
                     break;
+                case SetLaunchChoiceType:
+                    request = root.TryGetProperty("choiceId", out var choiceElement) &&
+                        choiceElement.ValueKind == JsonValueKind.String &&
+                        choiceElement.GetString() is { } choiceId &&
+                        LaunchChoiceIdPattern().IsMatch(choiceId)
+                            ? new BoardLinkSetLaunchChoiceRequest(requestId, choiceId)
+                            : null;
+                    break;
                 case OtherAccountSignInType:
                     request = new BoardLinkOtherAccountSignInRequest(requestId);
                     break;
@@ -267,6 +313,9 @@ public static class BoardLinkProtocol
             case BoardLinkRunRuleRequest runRule:
                 return ActionToJson(
                     await handler.RunRuleAsync(runRule.RuleId).WaitAsync(cancellationToken).ConfigureAwait(false));
+            case BoardLinkSetLaunchChoiceRequest setLaunchChoice:
+                await handler.SetLaunchChoiceAsync(setLaunchChoice.ChoiceId).WaitAsync(cancellationToken).ConfigureAwait(false);
+                return new JsonObject();
             case BoardLinkOtherAccountSignInRequest:
                 return ActionToJson(
                     await handler.OtherAccountSignInAsync().WaitAsync(cancellationToken).ConfigureAwait(false));
@@ -327,11 +376,23 @@ public static class BoardLinkProtocol
                 ["id"] = rule.Id.ToString("D"),
                 ["name"] = rule.Name,
                 ["hotkey"] = rule.Hotkey,
+                ["usesLaunchChoices"] = rule.UsesLaunchChoices,
             });
+        }
+
+        var publicChoices = LimitLaunchChoices(state.LaunchChoices);
+        var choices = new JsonArray();
+        foreach (var choice in publicChoices)
+        {
+            choices.Add(new JsonObject { ["id"] = choice.Id, ["name"] = choice.Name });
         }
 
         return new JsonObject
         {
+            ["launchChoices"] = choices,
+            ["selectedLaunchChoiceId"] = publicChoices.Any(choice => choice.Id == state.SelectedLaunchChoiceId)
+                ? state.SelectedLaunchChoiceId
+                : null,
             ["ready"] = state.Ready,
             ["paused"] = state.Paused,
             ["rules"] = rules,

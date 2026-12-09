@@ -7,6 +7,7 @@ public sealed class AutomationCoordinator : IAsyncDisposable
     private readonly IHotkeyService _hotkey;
     private readonly IProcessMonitor _processMonitor;
     private readonly IReadOnlyList<AutomationRuleBinding> _rules;
+    private readonly Func<AutomationSettings, AutomationSettings> _resolveRule;
     private string? _monitoredProcessName;
     private CancellationTokenSource? _lifetime;
     private Task? _restoreTask;
@@ -16,13 +17,15 @@ public sealed class AutomationCoordinator : IAsyncDisposable
         AutomationEngine engine,
         IHotkeyService hotkey,
         IProcessMonitor processMonitor,
-        IReadOnlyList<AutomationRuleBinding>? rules = null)
+        IReadOnlyList<AutomationRuleBinding>? rules = null,
+        Func<AutomationSettings, AutomationSettings>? resolveRule = null)
     {
         _settings = settings;
         _engine = engine;
         _hotkey = hotkey;
         _processMonitor = processMonitor;
         _rules = rules ?? [];
+        _resolveRule = resolveRule ?? (rule => rule);
     }
 
     /// <summary>
@@ -104,11 +107,30 @@ public sealed class AutomationCoordinator : IAsyncDisposable
             return;
         }
 
-        var result = await _engine.StartRuleAsync(binding.Rule, binding.Profile, LifetimeToken);
+        await StartRuleAsync(binding.Rule, binding.Profile);
+    }
+
+    public async Task StartCurrentRuleAsync()
+    {
+        var active = _engine.ActiveRule;
+        if (active.UseLaunchChoices)
+        {
+            var original = _rules.FirstOrDefault(binding => binding.Rule.Id == active.Id)?.Rule ?? _settings;
+            await StartRuleAsync(original, profile: null);
+            return;
+        }
+
+        await _engine.StartAsync(AutomationTrigger.Hotkey, LifetimeToken);
+    }
+
+    private async Task StartRuleAsync(AutomationSettings original, GameAccountProfile? profile)
+    {
+        var rule = _resolveRule(original);
+        var result = await _engine.StartRuleAsync(rule, profile, LifetimeToken);
         if (result.Started)
         {
             // 규칙마다 감시 대상이 다를 수 있다.
-            await WatchAsync(binding.Rule, LifetimeToken);
+            await WatchAsync(rule, LifetimeToken);
         }
     }
 
@@ -149,7 +171,7 @@ public sealed class AutomationCoordinator : IAsyncDisposable
     {
         if (!IsPaused)
         {
-            await _engine.StartAsync(AutomationTrigger.Hotkey, LifetimeToken);
+            await StartCurrentRuleAsync();
         }
     }
 

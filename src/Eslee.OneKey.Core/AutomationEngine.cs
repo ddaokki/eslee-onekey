@@ -216,6 +216,7 @@ public sealed class AutomationEngine : IAsyncDisposable
         Enabled = true,
         Hotkey = new HotkeyGesture(),
         AccountProfileId = null,
+        UseLaunchChoices = false,
     };
 
     /// <summary>

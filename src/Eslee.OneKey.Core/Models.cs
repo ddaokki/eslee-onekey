@@ -77,6 +77,7 @@ public sealed record AutomationSettings
     /// 씁니다. 비워 두면 인자 없이 실행합니다.
     /// </summary>
     public string LaunchArguments { get; init; } = string.Empty;
+    public bool UseLaunchChoices { get; init; }
     public bool UseDiscordIntegration { get; init; }
     public string DiscordProcessName { get; init; } = "Discord";
     public string DiscordExecutablePath { get; init; } = string.Empty;
@@ -112,6 +113,8 @@ public sealed record AutomationSettings
     public TimeSpan RestorePollInterval { get; init; } = TimeSpan.FromSeconds(5);
 }
 
+public sealed record LaunchChoice(string Id, string Name, string Arguments = "", string WatchProcessName = "");
+
 public sealed record AppSettings
 {
     public int SchemaVersion { get; init; } = 6;
@@ -127,6 +130,8 @@ public sealed record AppSettings
     public string DiscordExecutablePath { get; init; } = string.Empty;
     public string DiscordProcessName { get; init; } = "Discord";
     public List<AutomationSettings> Automations { get; init; } = [new()];
+    public LaunchChoice[] LaunchChoices { get; init; } = [];
+    public string? SelectedLaunchChoiceId { get; init; }
 
     /// <summary>
     /// 계정 프로필은 자동화와 분리해 둡니다. 자동화 규칙이 늘어나도 같은 프로필을
