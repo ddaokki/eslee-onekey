@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private readonly WindowsProcessService _processes = new();
     private readonly StartupRegistrationService _startup = new();
     private JsonSettingsStore? _settingsStore;
+    private readonly SemaphoreSlim _settingsSaveGate = new(1);
     private JsonSessionStore? _sessionStore;
     private DpapiSecretStore? _secretStore;
     private FileAppLogger? _logger;
@@ -58,6 +59,25 @@ public partial class MainWindow : Window
     private bool _shuttingDown;
     private bool _initializationFailed;
     private bool _initializationErrorShown;
+    private QuickLaunchWindow? _quickWindow;
+    private AudioQuickWindow? _audioWindow;
+    private string? _lastNotifiedError;
+
+    /// <summary>위젯 보드가 버튼을 대신 보여 주는 연결입니다.</summary>
+    private BoardLinkServer? _boardLink;
+
+    /// <summary>
+    /// 보드가 버튼을 맡고 있는 동안 true입니다. 실행 중에만 쓰는 값이라 저장된
+    /// ShowQuickButtons는 바꾸지 않고, 연결이 끊어지면 다시 false가 됩니다.
+    /// </summary>
+    private bool _boardHosted;
+
+    /// <summary>버튼 창 상태 줄에 마지막으로 보낸 문구입니다. 창이 닫혀 있어도 보드에 같은 줄을 보여 줍니다.</summary>
+    private string? _quickStatusText;
+    private bool _quickStatusIsError;
+
+    /// <summary>마지막으로 읽은 기본 출력 장치가 헤드셋(true)인지 스피커(false)인지, 둘 다 아닌지(null)입니다.</summary>
+    private bool? _quickAudioHeadset;
 
     private static readonly TimeSpan UpdateCheckInterval = TimeSpan.FromHours(24);
 
@@ -114,7 +134,9 @@ public partial class MainWindow : Window
             await RefreshAccountStatusesAsync();
             await RefreshAudioEndpointsAsync();
             await StartRuntimeAsync();
+            SyncQuickButtons();
             UpdateStatus();
+            StartBoardLink();
 
             if (_startMinimized)
             {
@@ -291,7 +313,8 @@ public partial class MainWindow : Window
             _engine,
             hotkey,
             monitor,
-            CreateRuleBindings(windowHandle));
+            CreateRuleBindings(windowHandle),
+            rule => LaunchChoices.Resolve(rule, _appSettings.LaunchChoices ?? [], _appSettings.SelectedLaunchChoiceId));
         await _coordinator.InitializeAsync();
         if (_coordinator.LastError is not null)
         {
@@ -553,9 +576,10 @@ public partial class MainWindow : Window
             SchemaVersion = SettingsMigration.CurrentSchemaVersion,
             Automations = [.. _rules],
         };
-        await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+        await PersistSettingsAsync();
         _logger?.Info("automation-rules-applied", logMessage);
         await StartRuntimeAsync();
+        SyncQuickButtons();
         UpdateStatus();
     }
 
@@ -575,10 +599,12 @@ public partial class MainWindow : Window
 
         UseProgramCheck.IsChecked = !string.IsNullOrWhiteSpace(rule.LaunchExecutablePath);
         LaunchPathText.Text = rule.LaunchExecutablePath;
+        LaunchArgumentsText.Text = rule.LaunchArguments;
         WatchProcessText.Text = rule.WatchProcessName;
 
         UseAccountCheck.IsChecked = rule.AccountProfileId is not null;
         var profile = CurrentAccountProfile();
+        CloseGameToSwitchCheck.IsChecked = profile?.CloseRunningGameToSwitch ?? false;
         SessionFilePathText.Text = profile?.SessionFilePath ?? string.Empty;
         LauncherProcessesText.Text = string.Join(", ", profile?.LauncherProcessNames ?? []);
         BlockingProcessesText.Text = string.Join(", ", profile?.BlockingProcessNames ?? []);
@@ -788,6 +814,13 @@ public partial class MainWindow : Window
         var endpoints = await _audio.GetOutputEndpointsAsync(CancellationToken.None);
         AudioEndpointCombo.ItemsSource = endpoints;
         AudioEndpointCombo.SelectedValue = selected;
+
+        var speaker = QuickSpeakerCombo.SelectedValue as string ?? _appSettings.QuickSpeakerEndpointId;
+        var headset = QuickHeadsetCombo.SelectedValue as string ?? _appSettings.QuickHeadsetEndpointId;
+        QuickSpeakerCombo.ItemsSource = endpoints;
+        QuickSpeakerCombo.SelectedValue = speaker;
+        QuickHeadsetCombo.ItemsSource = endpoints;
+        QuickHeadsetCombo.SelectedValue = headset;
     }
 
     private AutomationSettings ReadAutomationFromControls() => new()
@@ -805,6 +838,8 @@ public partial class MainWindow : Window
             WinCheck.IsChecked == true,
             HotkeyText.Text.Trim()),
         LaunchExecutablePath = UseProgramCheck.IsChecked == true ? LaunchPathText.Text.Trim() : string.Empty,
+        LaunchArguments = UseProgramCheck.IsChecked == true ? LaunchArgumentsText.Text.Trim() : string.Empty,
+        UseLaunchChoices = _automation.UseLaunchChoices,
         WatchProcessName = UseProgramCheck.IsChecked == true
             ? WindowsProcessService.NormalizeProcessName(WatchProcessText.Text)
             : string.Empty,
@@ -957,21 +992,47 @@ public partial class MainWindow : Window
     /// </summary>
     private async void OpenOtherAccountSignIn_Click(object sender, RoutedEventArgs e)
     {
+        var (succeeded, message) = await OpenOtherAccountSignInAsync(
+            CurrentAccountProfile(),
+            _automation.LaunchExecutablePath);
+        await RefreshAccountStatusesAsync();
+        MessageBox.Show(
+            message,
+            "계정 로그인",
+            MessageBoxButton.OK,
+            succeeded ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    /// <summary>
+    /// 설정 화면과 바탕화면 버튼이 함께 쓰는 경로입니다. 프로필이나 실행 파일을 주지
+    /// 않으면 저장된 설정에서 쓸 수 있는 첫 값을 고릅니다. 결과는 문구로 돌려주고,
+    /// 어떻게 보여 줄지는 부른 쪽이 정합니다.
+    /// </summary>
+    private async Task<(bool Succeeded, string Message)> OpenOtherAccountSignInAsync(
+        GameAccountProfile? profile,
+        string? executablePath)
+    {
         if (CreateAccountSessionService() is not { } service)
         {
-            return;
+            return (false, "계정 전환 기능이 아직 준비되지 않았습니다.");
         }
 
-        var profile = CurrentAccountProfile() ?? _appSettings.AccountProfiles.FirstOrDefault();
+        profile ??= _appSettings.AccountProfiles.FirstOrDefault(candidate =>
+            !string.IsNullOrWhiteSpace(candidate.SessionFilePath));
         if (profile is null)
         {
-            MessageBox.Show("먼저 현재 로그인 계정을 한 번 등록하세요.", "계정 로그인");
-            return;
+            return (false, "먼저 현재 로그인 계정을 한 번 등록하세요.");
+        }
+
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            executablePath = _appSettings.Automations
+                .Select(rule => rule.LaunchExecutablePath)
+                .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
         }
 
         try
         {
-            var executablePath = _automation.LaunchExecutablePath;
             var result = await AutomationEngine.RunAccountMaintenanceAsync(async () =>
             {
                 var prepared = await service.PrepareForNewSignInAsync(profile, CancellationToken.None);
@@ -979,29 +1040,19 @@ public partial class MainWindow : Window
                     await _processes.StartAsync(executablePath, CancellationToken.None);
                 return prepared;
             });
-            await RefreshAccountStatusesAsync();
             if (!result.CanContinue)
             {
-                MessageBox.Show(result.Message ?? "로그인 화면을 열지 못했습니다.", "계정 로그인");
-                return;
+                return (false, result.Message ?? "로그인 화면을 열지 못했습니다.");
             }
 
-            if (string.IsNullOrWhiteSpace(_automation.LaunchExecutablePath))
-            {
-                MessageBox.Show(
-                    "로그인되지 않은 상태로 만들었습니다. 실행 파일이 없어 런처는 직접 실행해 주세요.",
-                    "계정 로그인");
-                return;
-            }
-
-            MessageBox.Show(
-                "로그인 화면을 열었습니다. 다른 계정으로 로그인한 뒤 그 자동화에서 현재 로그인 계정 등록을 누르세요.",
-                "계정 로그인");
+            return string.IsNullOrWhiteSpace(executablePath)
+                ? (true, "로그인되지 않은 상태로 만들었습니다. 실행 파일이 없어 런처는 직접 실행해 주세요.")
+                : (true, "로그인 화면을 열었습니다. 다른 계정으로 로그인한 뒤 그 자동화에서 현재 로그인 계정 등록을 누르세요.");
         }
         catch (Exception exception)
         {
             _logger?.Error("account-signin-open-failed", exception, "로그인 화면을 열지 못했습니다.");
-            MessageBox.Show(exception.Message, "계정 로그인", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return (false, exception.Message);
         }
     }
 
@@ -1040,6 +1091,7 @@ public partial class MainWindow : Window
         SessionFilePath = SessionFilePathText.Text.Trim(),
         LauncherProcessNames = SplitNames(LauncherProcessesText.Text),
         BlockingProcessNames = SplitNames(BlockingProcessesText.Text),
+        CloseRunningGameToSwitch = CloseGameToSwitchCheck.IsChecked == true,
     };
 
     private static List<string> SplitNames(string value) =>
@@ -1058,7 +1110,7 @@ public partial class MainWindow : Window
     {
         if (_settingsStore is not null)
         {
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
         }
     }
 
@@ -1268,6 +1320,11 @@ public partial class MainWindow : Window
         try
         {
             CommitEditingRule();
+            // 계정 칸의 값은 등록 버튼을 누를 때만 저장되던 것이라, 여기서도 함께 저장한다.
+            if (UseAccountCheck.IsChecked == true && CurrentAccountProfile() is { } editedProfile)
+            {
+                SaveAccountProfile(ReadAccountProfileFromControls(editedProfile));
+            }
             ApplyGlobalsToRules();
             var existingToken = await _secretStore.LoadDiscordApiTokenAsync(CancellationToken.None);
             DiscordApiUrlPolicy.ValidateOptional(ApiUrlText.Text.Trim());
@@ -1289,9 +1346,10 @@ public partial class MainWindow : Window
                 SchemaVersion = SettingsMigration.CurrentSchemaVersion,
                 Automations = [.. _rules],
             };
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
             _logger?.Info("settings-saved", "자동화 규칙을 저장하고 다시 적용했습니다.");
             await StartRuntimeAsync();
+            SyncQuickButtons();
             RefreshRuleList(_editingRule);
             UpdateStatus();
             MessageBox.Show("자동화 규칙을 저장했습니다.", "eslee OneKey");
@@ -1324,6 +1382,9 @@ public partial class MainWindow : Window
     private void LoadGlobalSettingsIntoControls()
     {
         StartupCheck.IsChecked = _appSettings.StartWithWindows || _startup.IsEnabled();
+        QuickButtonsCheck.IsChecked = _appSettings.ShowQuickButtons;
+        QuickButtonsTopmostCheck.IsChecked = _appSettings.QuickButtonsTopmost;
+        AutoSwitchAudioCheck.IsChecked = _appSettings.AutoSwitchAudio;
         RpcClientIdText.Text = _appSettings.DiscordRpcClientId;
         ApiUrlText.Text = _appSettings.DiscordApiBaseUrl;
         DiscordPathText.Text = _appSettings.DiscordExecutablePath;
@@ -1373,6 +1434,11 @@ public partial class MainWindow : Window
             {
                 SchemaVersion = SettingsMigration.CurrentSchemaVersion,
                 StartWithWindows = StartupCheck.IsChecked == true,
+                ShowQuickButtons = QuickButtonsCheck.IsChecked == true,
+                QuickButtonsTopmost = QuickButtonsTopmostCheck.IsChecked == true,
+                AutoSwitchAudio = AutoSwitchAudioCheck.IsChecked == true,
+                QuickSpeakerEndpointId = QuickSpeakerCombo.SelectedValue as string ?? string.Empty,
+                QuickHeadsetEndpointId = QuickHeadsetCombo.SelectedValue as string ?? string.Empty,
                 DiscordRpcClientId = RpcClientIdText.Text.Trim(),
                 DiscordApiBaseUrl = ApiUrlText.Text.Trim(),
                 DiscordExecutablePath = DiscordPathText.Text.Trim(),
@@ -1381,12 +1447,13 @@ public partial class MainWindow : Window
             // 엔진은 규칙 단위로만 설정을 읽으므로 전역 값을 규칙에 얹어 저장한다.
             ApplyGlobalsToRules();
             _appSettings = _appSettings with { Automations = [.. _rules] };
-            await _settingsStore.SaveAsync(_appSettings, CancellationToken.None);
+            await PersistSettingsAsync();
             _startup.SetEnabled(
                 _appSettings.StartWithWindows,
                 Environment.ProcessPath ?? throw new InvalidOperationException("현재 실행 경로를 찾을 수 없습니다."));
             _logger?.Info("app-settings-saved", "앱 설정을 저장했습니다.");
             await StartRuntimeAsync();
+            SyncQuickButtons();
             UpdateStatus();
             MessageBox.Show("앱 설정을 저장했습니다.", "eslee OneKey");
         }
@@ -1440,12 +1507,12 @@ public partial class MainWindow : Window
 
     private async void StartNow_Click(object sender, RoutedEventArgs e)
     {
-        if (_engine is null)
+        if (_coordinator is null)
         {
             MessageBox.Show("자동화가 비활성화되었거나 아직 준비되지 않았습니다.", "eslee OneKey");
             return;
         }
-        await _engine.StartAsync(AutomationTrigger.Hotkey);
+        await _coordinator.StartCurrentRuleAsync();
         UpdateStatus();
     }
 
@@ -1578,7 +1645,381 @@ public partial class MainWindow : Window
                 : item.Id == activeId && running ? stateText : "대기 중";
         }
         _tray?.SetRestorePending(state == AutomationState.RestorePending);
+
+        var hasError = !string.IsNullOrWhiteSpace(error);
+        SetQuickStatus(
+            hasError ? error : running ? $"{_engine?.ActiveRule.Name} · {stateText}" : null,
+            hasError);
+
+        // 자동화가 장치를 바꿨을 수 있으니 오디오 버튼의 강조도 다시 맞춘다.
+        _ = RefreshQuickAudioAsync();
+
+        // 창을 닫아 둔 채 단축키나 버튼만 쓰면 실패를 볼 길이 없다. 새 오류는 트레이로도 알린다.
+        var engineError = _engine?.LastError;
+        if (!string.IsNullOrWhiteSpace(engineError) && engineError != _lastNotifiedError)
+        {
+            _tray?.ShowBalloon("eslee OneKey", engineError);
+        }
+        _lastNotifiedError = engineError;
+        PublishBoardState();
     }
+
+    /// <summary>
+    /// 버튼 창 상태 줄을 바꾸는 단 하나의 길입니다. 창이 닫혀 있어도 문구를 기억해
+    /// 위젯 보드가 같은 줄을 보여 줄 수 있게 합니다.
+    /// </summary>
+    private void SetQuickStatus(string? text, bool isError)
+    {
+        _quickStatusText = string.IsNullOrWhiteSpace(text) ? null : text;
+        _quickStatusIsError = _quickStatusText is not null && isError;
+        _quickWindow?.SetStatus(text, isError);
+        PublishBoardState();
+    }
+
+    /// <summary>
+    /// 설정에 맞춰 버튼 창을 띄우거나 닫고, 버튼 목록을 적용된 자동화와 맞춥니다.
+    /// 위젯 보드가 버튼을 맡고 있으면 저장된 설정과 상관없이 창을 닫아 둡니다.
+    /// </summary>
+    private void SyncQuickButtons()
+    {
+        _tray?.SetQuickButtonsShown(_appSettings.ShowQuickButtons);
+        if (_engine is not null)
+        {
+            _engine.AudioSwitchingEnabled = _appSettings.AutoSwitchAudio;
+        }
+        // 규칙 목록이나 설정이 바뀌었을 수 있으니 보드에도 알린다.
+        PublishBoardState();
+        if (!_appSettings.ShowQuickButtons || _boardHosted)
+        {
+            _audioWindow?.Close();
+            _audioWindow = null;
+            _quickWindow?.Close();
+            _quickWindow = null;
+            return;
+        }
+
+        var created = _quickWindow is null;
+        if (_quickWindow is null)
+        {
+            _quickWindow = new QuickLaunchWindow();
+            _quickWindow.RuleRequested += RunRuleFromQuickButtonAsync;
+            _quickWindow.PlacementChanged += QuickWindow_PlacementChanged;
+            _quickWindow.HideRequested += (_, _) => _ = SetQuickButtonsShownAsync(false);
+            _quickWindow.OpenAppRequested += (_, _) => OpenFromTray();
+            _quickWindow.OtherAccountSignInRequested += async () => await OtherAccountSignInFromQuickAsync();
+            // 보드가 버튼을 돌려준 뒤 다시 만든 창도 보드가 보여 주던 상태 줄을 이어 보여 준다.
+            _quickWindow.SetStatus(_quickStatusText, _quickStatusIsError);
+        }
+
+        _quickWindow.SetRules(_appSettings.Automations);
+        _quickWindow.SetTopmost(_appSettings.QuickButtonsTopmost);
+        if (created)
+        {
+            // 크기를 알기 전에 한 번, 실제 크기가 정해진 뒤 한 번 더 자리를 잡는다.
+            _quickWindow.Place(_appSettings.QuickButtonsLeft, _appSettings.QuickButtonsTop);
+            _quickWindow.Show();
+            _quickWindow.Place(_appSettings.QuickButtonsLeft, _appSettings.QuickButtonsTop);
+            // 붙어 있는 오디오 창은 이 창이 움직이거나 커질 때 함께 따라간다.
+            _quickWindow.LocationChanged += (_, _) => PlaceAudioWindow();
+            _quickWindow.SizeChanged += (_, _) => PlaceAudioWindow();
+        }
+
+        SyncAudioWindow();
+    }
+
+    /// <summary>오디오 버튼 창은 자동화 버튼 창과 함께 뜨고 함께 닫힙니다.</summary>
+    private void SyncAudioWindow()
+    {
+        if (_audioWindow is null)
+        {
+            _audioWindow = new AudioQuickWindow();
+            _audioWindow.AutoSwitchToggleRequested += (_, _) =>
+                _ = SetAutoSwitchAudioAsync(!_appSettings.AutoSwitchAudio);
+            _audioWindow.VolumeMixerRequested += (_, _) => _ = OpenVolumeMixer();
+            _audioWindow.DeviceRequested += headset => _ = SwitchQuickAudioAsync(headset);
+            // 다른 곳에서 장치를 바꿨을 수 있으니 마우스를 올릴 때 강조를 다시 맞춘다.
+            _audioWindow.MouseEnter += (_, _) => _ = RefreshQuickAudioAsync();
+            _audioWindow.SizeChanged += (_, _) => PlaceAudioWindow();
+            var magnet = new WindowMagnet(_audioWindow, () => _quickWindow);
+            magnet.Dropped += AudioWindow_Dropped;
+            _audioWindow.Show();
+        }
+
+        _audioWindow.Topmost = _appSettings.QuickButtonsTopmost;
+        _audioWindow.SetAutoSwitch(_appSettings.AutoSwitchAudio);
+        PlaceAudioWindow();
+        _ = RefreshQuickAudioAsync();
+    }
+
+    /// <summary>헤드셋을 따로 고르지 않았으면 자동화에 지정된 출력 장치를 헤드셋으로 봅니다.</summary>
+    private string QuickHeadsetEndpointId =>
+        !string.IsNullOrWhiteSpace(_appSettings.QuickHeadsetEndpointId)
+            ? _appSettings.QuickHeadsetEndpointId
+            : _appSettings.Automations
+                .Select(rule => rule.TargetAudioEndpointId)
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? string.Empty;
+
+    /// <summary>
+    /// 버튼을 누르면 자동화와 상관없이 바로 그 장치를 기본 출력으로 만듭니다.
+    /// 장치를 아직 고르지 않았으면 바탕화면 버튼에서는 설정 화면을 열어 주지만,
+    /// 위젯 보드에서 부른 경우(<paramref name="openSettingsWhenUnset"/>가 false)에는 문구만 돌려줍니다.
+    /// </summary>
+    private async Task<(bool Ok, string? Message)> SwitchQuickAudioAsync(bool headset, bool openSettingsWhenUnset = true)
+    {
+        var name = headset ? "헤드셋" : "스피커";
+        var endpointId = headset ? QuickHeadsetEndpointId : _appSettings.QuickSpeakerEndpointId;
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            var unset = $"앱 설정에서 {name} 장치를 먼저 고르세요.";
+            SetQuickStatus(unset, isError: true);
+            if (openSettingsWhenUnset)
+            {
+                OpenFromTray();
+                MainTabs.SelectedIndex = 1;
+            }
+            return (false, unset);
+        }
+
+        (bool Ok, string? Message) result;
+        try
+        {
+            var endpoints = await _audio.GetOutputEndpointsAsync(CancellationToken.None);
+            if (!endpoints.Any(endpoint => endpoint.IsActive && endpoint.Id == endpointId))
+            {
+                var missing = $"{name} 장치가 연결되어 있지 않습니다.";
+                SetQuickStatus(missing, isError: true);
+                return (false, missing);
+            }
+
+            await _audio.SetDefaultOutputAsync(endpointId, CancellationToken.None);
+            _logger?.Info("quick-audio-switched", $"버튼으로 기본 출력을 {name}(으)로 바꿨습니다.");
+            SetQuickStatus(null, isError: false);
+            result = (true, null);
+        }
+        catch (Exception exception) when (exception is COMException
+            or InvalidCastException
+            or InvalidOperationException)
+        {
+            _logger?.Error("quick-audio-failed", exception, "버튼으로 오디오 장치를 바꾸지 못했습니다.");
+            var failed = $"{name}(으)로 바꾸지 못했습니다.";
+            SetQuickStatus(failed, isError: true);
+            result = (false, failed);
+        }
+        await RefreshQuickAudioAsync();
+        return result;
+    }
+
+    /// <summary>
+    /// 현재 기본 출력이 헤드셋인지 스피커인지 다시 읽어 오디오 버튼 강조와 보드 상태에 반영합니다.
+    /// 버튼 창도 보드 연결도 없으면 읽지 않습니다.
+    /// </summary>
+    private async Task RefreshQuickAudioAsync(bool publish = true)
+    {
+        if (_audioWindow is null && _boardLink is not { IsConnected: true })
+        {
+            return;
+        }
+
+        bool? headset;
+        try
+        {
+            var current = await _audio.GetDefaultOutputIdAsync(CancellationToken.None);
+            headset = string.IsNullOrWhiteSpace(current) ? null
+                : current == QuickHeadsetEndpointId ? true
+                : current == _appSettings.QuickSpeakerEndpointId ? false
+                : null;
+        }
+        catch (Exception exception) when (exception is COMException or InvalidCastException)
+        {
+            headset = null;
+        }
+
+        _quickAudioHeadset = headset;
+        _audioWindow?.SetActiveDevice(headset);
+        if (publish)
+        {
+            PublishBoardState();
+        }
+    }
+
+    /// <summary>
+    /// 붙어 있으면 자동화 버튼 창의 그 변에 맞춰 두고, 떨어져 있으면 마지막 자리에 둡니다.
+    /// 저장된 자리가 화면 밖이면 아래쪽에 다시 붙입니다.
+    /// </summary>
+    private void PlaceAudioWindow()
+    {
+        if (_quickWindow is null || _audioWindow is null)
+        {
+            return;
+        }
+
+        var offset = _appSettings.AudioButtonsDockOffset;
+        var side = Enum.TryParse<DockSide>(_appSettings.AudioButtonsDock, out var parsed) ? parsed : DockSide.None;
+        if (side == DockSide.None)
+        {
+            if (QuickLaunchWindow.FitsOnScreen(
+                    _appSettings.AudioButtonsLeft,
+                    _appSettings.AudioButtonsTop,
+                    _audioWindow.ActualWidth,
+                    _audioWindow.ActualHeight))
+            {
+                _audioWindow.Left = _appSettings.AudioButtonsLeft!.Value;
+                _audioWindow.Top = _appSettings.AudioButtonsTop!.Value;
+                return;
+            }
+            side = DockSide.Bottom;
+            offset = 0;
+        }
+
+        var (left, top) = side switch
+        {
+            DockSide.Left => (_quickWindow.Left - _audioWindow.ActualWidth - WindowMagnet.GapDip, _quickWindow.Top + offset),
+            DockSide.Right => (_quickWindow.Left + _quickWindow.ActualWidth + WindowMagnet.GapDip, _quickWindow.Top + offset),
+            DockSide.Top => (_quickWindow.Left + offset, _quickWindow.Top - _audioWindow.ActualHeight - WindowMagnet.GapDip),
+            _ => (_quickWindow.Left + offset, _quickWindow.Top + _quickWindow.ActualHeight + WindowMagnet.GapDip),
+        };
+        _audioWindow.Left = left;
+        _audioWindow.Top = top;
+    }
+
+    private async void AudioWindow_Dropped(DockSide side, double offset)
+    {
+        if (_audioWindow is null)
+        {
+            return;
+        }
+
+        _appSettings = _appSettings with
+        {
+            AudioButtonsDock = side == DockSide.None ? string.Empty : side.ToString(),
+            AudioButtonsDockOffset = offset,
+            AudioButtonsLeft = _audioWindow.Left,
+            AudioButtonsTop = _audioWindow.Top,
+        };
+        await PersistQuietlyAsync();
+    }
+
+    private async Task SetAutoSwitchAudioAsync(bool enabled)
+    {
+        _appSettings = _appSettings with { AutoSwitchAudio = enabled };
+        AutoSwitchAudioCheck.IsChecked = enabled;
+        if (_engine is not null)
+        {
+            _engine.AudioSwitchingEnabled = enabled;
+        }
+        _audioWindow?.SetAutoSwitch(enabled);
+        _logger?.Info("audio-auto-switch", enabled ? "오디오 자동 전환을 켰습니다." : "오디오 자동 전환을 껐습니다.");
+        PublishBoardState();
+        await PersistQuietlyAsync();
+    }
+
+    private (bool Ok, string? Message) OpenVolumeMixer()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("sndvol.exe") { UseShellExecute = true });
+            return (true, null);
+        }
+        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
+        {
+            _logger?.Error("volume-mixer-failed", exception, "볼륨 믹서를 열지 못했습니다.");
+            const string failed = "볼륨 믹서를 열지 못했습니다.";
+            SetQuickStatus(failed, isError: true);
+            return (false, failed);
+        }
+    }
+
+    /// <summary>버튼은 단축키와 같은 경로로 자동화를 실행합니다.</summary>
+    private async Task RunRuleFromQuickButtonAsync(Guid ruleId) =>
+        await RunRuleAsync(ruleId, reportMissingRule: false);
+
+    /// <summary>
+    /// 바탕화면 버튼과 위젯 보드가 함께 쓰는 실행 경로입니다. 실패 문구는 버튼 창 상태 줄에도
+    /// 그대로 보입니다. 켜 둔 규칙을 찾지 못한 경우는 보드에만 알립니다(<paramref name="reportMissingRule"/>).
+    /// </summary>
+    private async Task<(bool Ok, string? Message)> RunRuleAsync(Guid ruleId, bool reportMissingRule)
+    {
+        if (_coordinator is null)
+        {
+            const string notReady = "자동화가 준비되지 않았습니다.";
+            SetQuickStatus(notReady, isError: true);
+            return (false, notReady);
+        }
+        if (_paused)
+        {
+            const string paused = "자동화가 일시정지 상태입니다.";
+            SetQuickStatus(paused, isError: true);
+            return (false, paused);
+        }
+
+        try
+        {
+            var found = await _coordinator.TriggerRuleAsync(ruleId);
+            UpdateStatus();
+            return found || !reportMissingRule
+                ? (true, null)
+                : (false, BoardLinkProtocol.RuleNotFoundMessage);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger?.Error("quick-button-failed", exception, "버튼으로 자동화를 실행하지 못했습니다.");
+            SetQuickStatus(exception.Message, isError: true);
+            return (false, exception.Message);
+        }
+    }
+
+    /// <summary>바탕화면 버튼 창의 "다른 계정으로 로그인하기"와 같은 동작입니다. 결과 문구를 상태 줄에 띄웁니다.</summary>
+    private async Task<(bool Ok, string Message)> OtherAccountSignInFromQuickAsync()
+    {
+        var (succeeded, message) = await OpenOtherAccountSignInAsync(profile: null, executablePath: null);
+        SetQuickStatus(message, isError: !succeeded);
+        return (succeeded, message);
+    }
+
+    private async void QuickWindow_PlacementChanged(object? sender, EventArgs e)
+    {
+        if (_quickWindow is null)
+        {
+            return;
+        }
+
+        _appSettings = _appSettings with
+        {
+            QuickButtonsLeft = _quickWindow.Left,
+            QuickButtonsTop = _quickWindow.Top,
+            QuickButtonsTopmost = _quickWindow.Topmost,
+        };
+        QuickButtonsTopmostCheck.IsChecked = _quickWindow.Topmost;
+        if (_audioWindow is not null)
+        {
+            _audioWindow.Topmost = _quickWindow.Topmost;
+        }
+        await PersistQuietlyAsync();
+    }
+
+    private async Task SetQuickButtonsShownAsync(bool shown)
+    {
+        _appSettings = _appSettings with { ShowQuickButtons = shown };
+        QuickButtonsCheck.IsChecked = shown;
+        SyncQuickButtons();
+        await PersistQuietlyAsync();
+    }
+
+    /// <summary>버튼 창의 위치 같은 사소한 값을 저장합니다. 실패해도 동작에는 지장이 없습니다.</summary>
+    private async Task PersistQuietlyAsync()
+    {
+        try
+        {
+            await PersistAccountChangesAsync();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _logger?.Error("quick-buttons-save-failed", exception, "버튼 창 설정을 저장하지 못했습니다.");
+        }
+    }
+
+    public void ToggleQuickButtonsFromTray() =>
+        Dispatcher.Invoke(() => _ = SetQuickButtonsShownAsync(!_appSettings.ShowQuickButtons));
 
     private void TogglePaused()
     {
@@ -1688,7 +2129,189 @@ public partial class MainWindow : Window
         _logger?.Info("app-stop", "eslee OneKey를 종료했습니다.");
         _trayFolderLink?.Dispose();
         _trayFolderLink = null;
+        StopBoardLink();
+        _audioWindow?.Close();
+        _audioWindow = null;
+        _quickWindow?.Close();
+        _quickWindow = null;
         _tray?.Dispose();
         _tray = null;
+    }
+
+    /// <summary>
+    /// 위젯 보드 연동 서버를 엽니다. 설정과 런타임이 준비된 뒤에 열어야 첫 상태가 온전합니다.
+    /// 요청은 백그라운드에서 들어오므로 <see cref="BoardLinkBridge"/>가 UI 스레드로 넘깁니다.
+    /// </summary>
+    private void StartBoardLink()
+    {
+        if (_boardLink is not null)
+        {
+            return;
+        }
+
+        _boardLink = new BoardLinkServer(
+            BoardLinkProtocol.BuildDefaultPipeName(),
+            new BoardLinkBridge(this),
+            UpdateCheckService.FormatVersion(CurrentVersion),
+            (eventName, message) => _logger?.Info(eventName, message),
+            (eventName, exception) => _logger?.Error(eventName, exception, exception.Message));
+        // 끊긴 알림은 큐에 넣기만 한다. 다음 클라이언트의 요청보다 먼저 처리되도록 순서를 지킨다.
+        _boardLink.Disconnected += BoardLink_Disconnected;
+        _boardLink.Start();
+    }
+
+    private void StopBoardLink()
+    {
+        if (_boardLink is null)
+        {
+            return;
+        }
+
+        _boardLink.Disconnected -= BoardLink_Disconnected;
+        _boardLink.Dispose();
+        _boardLink = null;
+        _boardHosted = false;
+    }
+
+    private void BoardLink_Disconnected(object? sender, EventArgs e) =>
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_shuttingDown || !_boardHosted)
+            {
+                return;
+            }
+
+            // 보드가 사라졌으니 설정대로 자체 버튼 창을 다시 띄운다.
+            _boardHosted = false;
+            _logger?.Info("board-link-unhosted", "위젯 보드 연결이 끊어져 버튼 창을 설정대로 되돌립니다.");
+            SyncQuickButtons();
+        });
+
+    private void SetBoardHosted(bool hosted)
+    {
+        if (_boardHosted == hosted)
+        {
+            PublishBoardState();
+            return;
+        }
+
+        _boardHosted = hosted;
+        _logger?.Info(
+            "board-link-hosted",
+            hosted ? "위젯 보드가 버튼을 맡아 버튼 창을 닫습니다." : "위젯 보드가 버튼을 돌려줘 버튼 창을 설정대로 되돌립니다.");
+        SyncQuickButtons();
+    }
+
+    /// <summary>보드에 보낼 상태를 한곳에서 만듭니다. 버튼 창이 보여 주는 값과 같아야 합니다.</summary>
+    private BoardLinkState BuildBoardState() => new(
+        Ready: !_initializationFailed && _coordinator is not null,
+        Paused: _paused,
+        Rules: _appSettings.Automations
+            .Where(rule => rule.Enabled)
+            .Select(rule => new BoardLinkRule(rule.Id, rule.Name, rule.Hotkey.ToString(), rule.UseLaunchChoices))
+            .ToArray(),
+        Status: new BoardLinkStatus(_quickStatusText, _quickStatusIsError),
+        Audio: new BoardLinkAudio(
+            _quickAudioHeadset,
+            _appSettings.AutoSwitchAudio,
+            SpeakerConfigured: !string.IsNullOrWhiteSpace(_appSettings.QuickSpeakerEndpointId),
+            HeadsetConfigured: !string.IsNullOrWhiteSpace(QuickHeadsetEndpointId)),
+        Hosted: _boardHosted)
+    {
+        LaunchChoices = GetBoardLaunchChoices(),
+        SelectedLaunchChoiceId = _appSettings.SelectedLaunchChoiceId,
+    };
+
+    private BoardLinkLaunchChoice[] GetBoardLaunchChoices() =>
+        BoardLinkProtocol.LimitLaunchChoices((_appSettings.LaunchChoices ?? [])
+            .OfType<LaunchChoice>()
+            .Select(choice => new BoardLinkLaunchChoice(choice.Id, choice.Name)));
+
+    private async Task PersistSettingsAsync(string? launchChoiceId = null)
+    {
+        await _settingsSaveGate.WaitAsync();
+        try
+        {
+            if (launchChoiceId is null)
+            {
+                await _settingsStore!.SaveAsync(_appSettings, CancellationToken.None);
+                return;
+            }
+
+            if (!GetBoardLaunchChoices().Any(choice => choice.Id == launchChoiceId))
+            {
+                throw new BoardLinkRequestException(BoardLinkProtocol.LaunchChoiceNotFoundMessage);
+            }
+
+            var updated = _appSettings with { SelectedLaunchChoiceId = launchChoiceId };
+            await _settingsStore!.SaveAsync(updated, CancellationToken.None);
+            _appSettings = _appSettings with { SelectedLaunchChoiceId = launchChoiceId };
+        }
+        finally
+        {
+            _settingsSaveGate.Release();
+        }
+    }
+
+    /// <summary>연결된 보드에 상태를 알립니다. 같은 상태는 서버가 걸러 내고 250ms 간격으로 모아 보냅니다.</summary>
+    private void PublishBoardState()
+    {
+        if (_boardLink is { IsConnected: true } link)
+        {
+            link.Publish(BuildBoardState());
+        }
+    }
+
+    /// <summary>
+    /// 보드 요청을 UI 스레드에서 바탕화면 버튼과 같은 메서드로 실행합니다. 런타임은 설정을
+    /// 저장할 때마다 다시 만들어지므로 엔진이나 코디네이터를 붙잡아 두지 않고 매번 창을 거칩니다.
+    /// </summary>
+    private sealed class BoardLinkBridge(MainWindow window) : IBoardLinkHandler
+    {
+        public Task<BoardLinkState> GetStateAsync() =>
+            window.Dispatcher.InvokeAsync(async () =>
+            {
+                await window.RefreshQuickAudioAsync(publish: false);
+                return window.BuildBoardState();
+            }).Task.Unwrap();
+
+        public Task<BoardLinkActionResult> RunRuleAsync(Guid ruleId) =>
+            window.Dispatcher.InvokeAsync(async () =>
+            {
+                var (ok, message) = await window.RunRuleAsync(ruleId, reportMissingRule: true);
+                return new BoardLinkActionResult(ok, message);
+            }).Task.Unwrap();
+
+        public Task<BoardLinkActionResult> OtherAccountSignInAsync() =>
+            window.Dispatcher.InvokeAsync(async () =>
+            {
+                var (ok, message) = await window.OtherAccountSignInFromQuickAsync();
+                return new BoardLinkActionResult(ok, message);
+            }).Task.Unwrap();
+
+        public Task SetLaunchChoiceAsync(string choiceId) =>
+            window.Dispatcher.InvokeAsync(() => window.PersistSettingsAsync(choiceId)).Task.Unwrap();
+
+        public Task<BoardLinkActionResult> SetAudioAsync(bool headset) =>
+            window.Dispatcher.InvokeAsync(async () =>
+            {
+                var (ok, message) = await window.SwitchQuickAudioAsync(headset, openSettingsWhenUnset: false);
+                return new BoardLinkActionResult(ok, message);
+            }).Task.Unwrap();
+
+        public Task<BoardLinkActionResult> OpenVolumeMixerAsync() =>
+            window.Dispatcher.InvokeAsync(() =>
+            {
+                var (ok, message) = window.OpenVolumeMixer();
+                return new BoardLinkActionResult(ok, message);
+            }).Task;
+
+        public Task SetAutoSwitchAsync(bool enabled) =>
+            window.Dispatcher.InvokeAsync(() => window.SetAutoSwitchAudioAsync(enabled)).Task.Unwrap();
+
+        public Task SetHostedAsync(bool hosted) =>
+            window.Dispatcher.InvokeAsync(() => window.SetBoardHosted(hosted)).Task;
+
+        public Task OpenAppAsync() => window.Dispatcher.InvokeAsync(window.OpenFromTray).Task;
     }
 }

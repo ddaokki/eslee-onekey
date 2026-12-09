@@ -28,3 +28,7 @@ Discord 상태를 모르면 통화를 방해할 수 있는 복원보다 현재 �
 
 MVP에서는 WMI 이벤트 구독보다 수명주기와 복구가 단순한 1초 프로세스 폴링을 사용합니다. 복원 대기는 기본 5초이며 API 실패 시 최대 60초로 증가합니다. CPU/네트워크 비용이 충분히 작고 시험하기 쉽습니다.
 
+## ADR-008: 위젯 보드 연동은 현재 사용자 전용 Named Pipe 서버
+
+robo-briefing 위젯 보드가 바탕화면 버튼 창(자동화 버튼, 오디오 버튼)을 카드로 대신 보여 줄 수 있게 OneKey가 `\\.\pipe\eslee.OneKey.Board.v1.<사용자 이름>` 서버를 엽니다(`docs/API_CONTRACT.md`의 board link v1). 로컬 HTTP 대신 파이프를 쓰고 `PipeOptions.CurrentUserOnly`로 같은 Windows 사용자만 연결하게 하며, 한 번에 한 클라이언트만 받습니다. 프로토콜 해석과 상태 비교는 `Eslee.OneKey.Core`의 `BoardLinkProtocol`에, 파이프 입출력은 `BoardLinkServer`에 두어 가짜 처리기로 시험합니다. 보드가 버튼을 맡는 동안(`setHosted`) 자체 버튼 창은 실행 중에만 닫고 저장된 `ShowQuickButtons`는 바꾸지 않으며, 연결이 끊어지면 설정대로 다시 띄웁니다. 토큰, 세션 파일 경로, Discord 비밀 값은 싣지 않습니다.
+
