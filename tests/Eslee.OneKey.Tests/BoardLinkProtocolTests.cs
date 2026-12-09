@@ -12,7 +12,7 @@ public sealed class BoardLinkProtocolTests
     [Fact]
     public void PipeNameUsesTheVersionedPrefixAndTheRawUserName()
     {
-        Assert.Equal("eslee.OneKey.Board.v1.jeong", BoardLinkProtocol.BuildPipeName("jeong"));
+        Assert.Equal("eslee.OneKey.Board.v1.player", BoardLinkProtocol.BuildPipeName("player"));
         Assert.Equal(
             "eslee.OneKey.Board.v1." + Environment.UserName,
             BoardLinkProtocol.BuildDefaultPipeName());
